@@ -6,6 +6,7 @@ const mocha = require('mocha')
 const it = mocha.it
 const describe = mocha.describe
 const beforeEach = mocha.beforeEach
+const afterEach = mocha.afterEach
 const SymbolNode = require('../lib/node/SymbolNode')
 
 function cleanAssert (a, b) {
@@ -377,6 +378,130 @@ describe('math-codegen', function () {
         x: 1,
         y: 2
       }) === 3)
+    })
+  })
+
+  describe('security', function () {
+    const ns = {
+      factory: function (x) { return x },
+      fn: function (x) { return x }
+    }
+
+    afterEach(function () {
+      delete globalThis.__mathCodegenPwned
+    })
+
+    it('should safely quote string literals in default mode', function () {
+      const cg = new CodeGenerator()
+      statement(cg.parse('"hello"'), 'ns.factory("hello")')
+      const compiled = cg.parse('"globalThis.__mathCodegenPwned = 1"').compile(ns)
+      assert.strictEqual(compiled.eval({}), 'globalThis.__mathCodegenPwned = 1')
+      assert.strictEqual(globalThis.__mathCodegenPwned, undefined)
+    })
+
+    it('should not execute string literals inside arrays (CVE-2026-41507 / GHSA-p6x5-p4xf-cc4r)', function () {
+      const cg = new CodeGenerator()
+      const compiled = cg.parse('["globalThis.__mathCodegenPwned = 1"]').compile(ns)
+      const result = compiled.eval({})
+      assert.deepStrictEqual(result, ['globalThis.__mathCodegenPwned = 1'])
+      assert.strictEqual(globalThis.__mathCodegenPwned, undefined)
+    })
+
+    it('should not execute string literals when raw is true', function () {
+      const cg = new CodeGenerator({ raw: true })
+      const compiled = cg.parse('"globalThis.__mathCodegenPwned = 1"').compile(ns)
+      assert.strictEqual(compiled.eval({}), 'globalThis.__mathCodegenPwned = 1')
+      assert.strictEqual(globalThis.__mathCodegenPwned, undefined)
+    })
+
+    it('should not execute string literals when rawCallExpressionElements is true', function () {
+      const cg = new CodeGenerator({ rawCallExpressionElements: true })
+      const compiled = cg.parse('fn("globalThis.__mathCodegenPwned = 1")').compile(ns)
+      assert.strictEqual(compiled.eval({}), 'globalThis.__mathCodegenPwned = 1')
+      assert.strictEqual(globalThis.__mathCodegenPwned, undefined)
+    })
+
+    it('should safely escape quotes, backslashes, and line separators in strings', function () {
+      const cg = new CodeGenerator()
+      const payload = '"]); globalThis.__mathCodegenPwned = 1; //\n\u2028\u2029\\'
+      const ast = {
+        type: 'ConstantNode',
+        value: payload,
+        valueType: 'string'
+      }
+      cg.statements = [cg.interpreter.next(ast)]
+      const compiled = cg.compile(ns)
+      assert.strictEqual(compiled.eval({}), payload)
+      assert.strictEqual(globalThis.__mathCodegenPwned, undefined)
+    })
+
+    it('should reject invalid ConstantNode values in raw and non-raw modes', function () {
+      const cg = new CodeGenerator({ raw: true })
+      assert.throws(function () {
+        cg.interpreter.next({
+          type: 'ConstantNode',
+          value: '1; globalThis.__mathCodegenPwned = 1',
+          valueType: 'number'
+        })
+      }, TypeError)
+      assert.throws(function () {
+        cg.interpreter.next({
+          type: 'ConstantNode',
+          value: 'globalThis.__mathCodegenPwned = 1',
+          valueType: 'boolean'
+        })
+      }, TypeError)
+    })
+
+    it('should disallow assignment to dangerous prototype properties', function () {
+      const cg = new CodeGenerator()
+      ;['__proto__', 'constructor', 'prototype', '__defineGetter__', '__defineSetter__'].forEach(function (prop) {
+        assert.throws(function () {
+          cg.parse(prop + ' = 1')
+        }, /is not allowed/)
+      })
+    })
+
+    it('should disallow reading Object.prototype and Function.prototype properties from scope or ns', function () {
+      const fnNs = function () {}
+      fnNs.factory = function (x) { return x }
+
+      const cg = new CodeGenerator()
+      ;['constructor', '__proto__', 'prototype', 'toString', 'valueOf', 'hasOwnProperty'].forEach(function (prop) {
+        const compiled = cg.parse(prop).compile(ns)
+        assert.throws(function () {
+          compiled.eval({})
+        }, /is undefined/)
+      })
+
+      ;['constructor', 'call', 'apply', 'bind', 'arguments', 'caller'].forEach(function (prop) {
+        const compiled = cg.parse(prop).compile(fnNs)
+        assert.throws(function () {
+          compiled.eval({})
+        }, /is undefined/)
+      })
+    })
+
+    it('should still allow methods defined on custom namespace prototypes', function () {
+      function CustomNamespace () {}
+      CustomNamespace.prototype.factory = function (x) { return x }
+      CustomNamespace.prototype.add = function (a, b) { return a + b }
+
+      const cg = new CodeGenerator()
+      const compiled = cg.parse('1 + 2').compile(new CustomNamespace())
+      assert.strictEqual(compiled.eval({}), 3)
+      assert.throws(function () {
+        cg.parse('constructor').compile(new CustomNamespace()).eval({})
+      }, /symbol "constructor" is undefined/)
+    })
+
+    it('should reject invalid identifier names in defs', function () {
+      const cg = new CodeGenerator(null, { 'bad"; globalThis.__mathCodegenPwned = 1; //': 1 })
+      cg.parse('1')
+      assert.throws(function () {
+        cg.compile(ns)
+      }, /must be a valid JS identifier/)
+      assert.strictEqual(globalThis.__mathCodegenPwned, undefined)
     })
   })
 })
